@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-t5gemma2-plugin"
+version = "0.1.0"
+description = "vLLM model plugin for encoder-decoder T5Gemma2 (Google)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [
+    { name = "Maxim Kurkin", email = "maximbider@gmail.com" },
+]
+dependencies = [
+    "vllm>=0.19.0",
+]
+
+[project.entry-points."vllm.general_plugins"]
+t5gemma2 = "vllm_t5gemma2_plugin:register_t5gemma2_model"
+
+[tool.setuptools]
+packages = ["vllm_t5gemma2_plugin"]
