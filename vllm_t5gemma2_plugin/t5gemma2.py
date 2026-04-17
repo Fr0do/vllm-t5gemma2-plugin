@@ -60,11 +60,15 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import (
+    MultiModalDataItems,
+    MultiModalDataParser,
+    ProcessorBatchItems,
+)
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
-    BaseMultiModalProcessor,
     BaseProcessingInfo,
+    EncDecMultiModalProcessor,
     PromptReplacement,
     PromptUpdate,
 )
@@ -229,6 +233,7 @@ class T5Gemma2Attention(nn.Module):
                 is_neox_style=True, rope_parameters=rope_parameters,
             )
 
+        self.is_encoder = is_encoder
         if is_encoder:
             from vllm.model_executor.layers.attention import MMEncoderAttention
             self.attn = MMEncoderAttention(
@@ -251,15 +256,28 @@ class T5Gemma2Attention(nn.Module):
         v, _ = self.v_proj(hidden_states)
 
         num_tokens = hidden_states.shape[0]
+
+        # Apply q_norm and k_norm: reshape to 3D, unsqueeze for norm, squeeze back
         q = q.view(num_tokens, self.num_heads, self.head_dim)
         k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-        v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
 
         q = self.q_norm(q.unsqueeze(2)).squeeze(2)
         k = self.k_norm(k.unsqueeze(2)).squeeze(2)
         q, k = self.rotary_emb(positions, q, k)
 
+        if self.is_encoder:
+            # MMEncoderAttention expects 3D: [batch, seq_len, hidden]
+            # Flatten heads back and add batch dim
+            q = q.reshape(num_tokens, -1).unsqueeze(0)
+            k = k.reshape(num_tokens, -1).unsqueeze(0)
+            v = v.unsqueeze(0)  # 2D from v_proj -> [1, tokens, hidden]
+        else:
+            # Decoder Attention expects 3D: [tokens, num_heads, head_dim]
+            v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+
         attn_output = self.attn(q, k, v)
+        if self.is_encoder and attn_output.dim() == 3:
+            attn_output = attn_output.squeeze(0)
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -742,63 +760,123 @@ class T5Gemma2Model(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Multimodal processing
+# Multimodal processing (encoder-decoder text modality, following bart-plugin)
 # ---------------------------------------------------------------------------
+
+class TextProcessorItems(ProcessorBatchItems[str]):
+    """Text modality items for encoder input."""
+
+    def __init__(self, data) -> None:
+        if data is None:
+            data = [""]
+        elif isinstance(data, str):
+            data = [data]
+        super().__init__(data, "text")
+
+
+class TextDataParser(MultiModalDataParser):
+    def __init__(self):
+        super().__init__()
+
+    def _parse_text_data(self, data):
+        if data is None:
+            return TextProcessorItems(None)
+        if isinstance(data, str):
+            return TextProcessorItems(data)
+        if isinstance(data, list) and all(isinstance(x, str) for x in data):
+            return TextProcessorItems(data)
+        return None
+
+    def _get_subparsers(self):
+        return {"text": self._parse_text_data}
+
 
 class T5Gemma2ProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self):
         return self.ctx.get_hf_config(T5Gemma2Config)
 
     def get_supported_mm_limits(self):
-        return {"image": None}
+        return {"text": 1}
 
-    def get_num_image_tokens(self, *, image_width, image_height):
-        vc = self.get_hf_config().encoder.vision_config
-        patches = int(vc.image_size // vc.patch_size)
-        return int(patches ** 0.5) ** 2
+    def get_mm_max_tokens_per_item(self, seq_len, mm_counts):
+        return {"text": seq_len}
 
-    def get_image_size_with_most_features(self):
-        vc = self.get_hf_config().encoder.vision_config
-        return ImageSize(width=vc.image_size, height=vc.image_size)
+    def get_data_parser(self):
+        return TextDataParser()
 
 
 class T5Gemma2DummyInputsBuilder(
     BaseDummyInputsBuilder[T5Gemma2ProcessingInfo],
 ):
     def get_dummy_text(self, mm_counts):
-        n = mm_counts.get("image", 0)
-        proc = self.info.ctx.get_hf_processor()
-        tok = getattr(proc, "boi_token",
-                      getattr(proc, "image_token", "<image>"))
-        return tok * n
+        # Decoder prompt is empty for enc-dec models
+        return ""
 
     def get_dummy_mm_data(self, seq_len, mm_counts, mm_options=None):
-        w, h = self.info.get_image_size_with_most_features()
-        n = mm_counts.get("image", 0)
-        return {"image": self._get_dummy_images(width=w, height=h,
-                                                 num_images=n)}
+        num_texts = mm_counts.get("text", 0)
+        if num_texts == 0:
+            return {}
+        return {"text": " ".join(["word"] * seq_len)}
 
 
 class T5Gemma2MultiModalProcessor(
-    BaseMultiModalProcessor[T5Gemma2ProcessingInfo],
+    EncDecMultiModalProcessor[T5Gemma2ProcessingInfo],
 ):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+    def create_encoder_prompt(self, prompt, mm_items):
+        """Return [0] placeholder; actual encoder tokens come from mm_data."""
+        return [0]
+
+    def create_decoder_prompt(self, prompt, mm_items):
+        """Decoder starts with BOS token only."""
+        return ""
+
+    def _call_hf_processor(self, prompt, mm_data, mm_kwargs, tok_kwargs):
+        from transformers.feature_extraction_utils import BatchFeature
+        tokenizer = self.info.get_tokenizer()
+
+        result = {}
+
+        # Get encoder text from mm_data["texts"] or from prompt itself
+        encoder_text = ""
+        if mm_data is not None and "texts" in mm_data:
+            texts = mm_data["texts"]
+            encoder_text = texts[0] if texts else ""
+        elif isinstance(prompt, str) and prompt:
+            encoder_text = prompt
+
+        if encoder_text:
+            enc_tok = tokenizer(encoder_text, return_tensors="pt",
+                                **tok_kwargs)
+            result["encoder_input_ids"] = enc_tok["input_ids"]
+
+        # Decoder input (empty or BOS)
+        prompt_str = prompt if isinstance(prompt, str) else ""
+        prompt_tok = tokenizer(
+            prompt_str if prompt_str else "", return_tensors="pt",
+            **tok_kwargs,
+        )
+        result["input_ids"] = prompt_tok["input_ids"]
+        return BatchFeature(result)
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
-        return dict(pixel_values=MultiModalFieldConfig.batched("image"))
+        return dict(encoder_input_ids=MultiModalFieldConfig.batched("text"))
 
     def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs,
                             out_mm_kwargs):
-        cfg = self.info.get_hf_config()
-        image_token_id = cfg.image_token_index
-        proc = self.info.ctx.get_hf_processor()
-        image_token = getattr(proc, "boi_token",
-                              getattr(proc, "image_token", "<image>"))
-
-        def replacement(item_idx):
-            n = self.info.get_num_image_tokens(image_width=0, image_height=0)
-            return [image_token_id] * n
-
-        return [PromptReplacement(modality="image", target=image_token,
-                                  replacement=replacement)]
+        num_text = mm_items.get_count("text", strict=False)
+        if num_text == 0:
+            return []
+        text_items = mm_items.get_items("text", TextProcessorItems)
+        tokenizer = self.info.get_tokenizer()
+        text = text_items.get(0)
+        num_tokens = len(tokenizer.encode(text, add_special_tokens=False))
+        # Replace placeholder token [0] (pad_token_id) with encoder token count
+        return [PromptReplacement(
+            modality="text", target=[0], replacement=[0] * num_tokens,
+        )]
 
 
 # ---------------------------------------------------------------------------
@@ -812,8 +890,6 @@ class T5Gemma2MultiModalProcessor(
 )
 class T5Gemma2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP):
     """T5Gemma2 for conditional generation (seq2seq)."""
-
-    supports_multimodal_raw_input_only = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -830,38 +906,42 @@ class T5Gemma2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP
             self.model.decoder.make_empty_intermediate_tensors
         )
 
-    @classmethod
-    def get_placeholder_str(cls, modality, i):
-        if modality.startswith("image"):
-            return "<image>"
-        return None
-
-    def embed_multimodal(self, **kwargs):
-        pv = kwargs.get("pixel_values")
-        if pv is None:
-            return []
-        return [torch.tensor([], device=pv.device).reshape(0, 0)
-                for _ in range(len(pv))]
+    def get_language_model(self):
+        return self.model.decoder
 
     def embed_input_ids(self, input_ids, multimodal_embeddings=None, **kw):
         return self.model.decoder.embed_input_ids(input_ids)
 
-    def get_language_model(self):
-        return self.model.decoder
+    def embed_multimodal(self, **kwargs):
+        """Run the encoder on encoder_input_ids and return encoder outputs."""
+        encoder_input_ids = kwargs.get("encoder_input_ids",
+                                       kwargs.get("input_ids"))
+        if encoder_input_ids is None:
+            return []
 
-    def get_encoder_outputs(self, input_ids, positions, pixel_values=None):
-        return self.model.get_encoder_outputs(input_ids, positions,
-                                              pixel_values)
+        # Parse into list of tensors
+        if isinstance(encoder_input_ids, list):
+            id_list = [t if isinstance(t, torch.Tensor)
+                       else torch.tensor(t) for t in encoder_input_ids]
+        else:
+            id_list = encoder_input_ids.unsqueeze(1).unbind(dim=0)
+
+        encoder_outputs = []
+        for enc_ids in id_list:
+            enc_ids = enc_ids.squeeze()
+            positions = torch.arange(
+                enc_ids.size(-1), dtype=torch.long, device=enc_ids.device,
+            )
+            output = self.model.encoder(positions, enc_ids)
+            encoder_outputs.append(output)
+        return encoder_outputs
 
     def forward(self, input_ids, positions, encoder_outputs=None,
                 intermediate_tensors=None, inputs_embeds=None,
-                pixel_values=None, **kwargs):
-        if encoder_outputs is None:
-            encoder_outputs = self.model.get_encoder_outputs(
-                kwargs.get("encoder_input_ids"),
-                kwargs.get("encoder_positions"),
-                pixel_values,
-            )
+                **kwargs):
+        if encoder_outputs is not None:
+            encoder_outputs = torch.cat(encoder_outputs, dim=0)
+
         return self.model(input_ids, positions, encoder_outputs,
                           intermediate_tensors, inputs_embeds)
 
