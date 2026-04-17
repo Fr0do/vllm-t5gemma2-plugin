@@ -550,10 +550,10 @@ class T5Gemma2Encoder(nn.Module):
         )
         self.start_layer, self.end_layer, self.layers = make_layers(
             tc["num_hidden_layers"],
-            lambda pfx: T5Gemma2EncoderLayer(
-                tc, layer_idx=int(pfx.split(".")[-1]) if "." in pfx else 0,
+            lambda prefix: T5Gemma2EncoderLayer(
+                tc, layer_idx=int(prefix.split(".")[-1]) if "." in prefix else 0,
                 cache_config=vllm_config.cache_config, quant_config=qc,
-                prefix=pfx,
+                prefix=prefix,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -637,10 +637,10 @@ class T5Gemma2Decoder(nn.Module):
         )
         self.start_layer, self.end_layer, self.layers = make_layers(
             tc["num_hidden_layers"],
-            lambda pfx: T5Gemma2DecoderLayer(
-                tc, layer_idx=int(pfx.split(".")[-1]) if "." in pfx else 0,
+            lambda prefix: T5Gemma2DecoderLayer(
+                tc, layer_idx=int(prefix.split(".")[-1]) if "." in prefix else 0,
                 cache_config=vllm_config.cache_config, quant_config=qc,
-                prefix=pfx,
+                prefix=prefix,
             ),
             prefix=f"{prefix}.layers",
         )
