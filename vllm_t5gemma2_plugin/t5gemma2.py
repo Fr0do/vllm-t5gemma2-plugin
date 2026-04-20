@@ -282,12 +282,18 @@ class T5Gemma2Attention(nn.Module):
         return output
 
 
-class T5Gemma2MergedAttention(nn.Module):
-    """Merged self + cross attention for decoder layers.
+class T5Gemma2DecoderSplitAttention(nn.Module):
+    """Split self + cross attention for decoder layers (vLLM-compatible).
 
-    Self-attention Q/K/V come from decoder hidden states.
-    Cross-attention K/V come from encoder hidden states (reusing k_proj, v_proj).
-    The K/V tensors are concatenated before the attention computation.
+    The original T5Gemma2 uses merged attention (joint softmax over
+    concatenated self+cross K/V). For vLLM's PagedAttention, we split
+    into separate self-attention (Attention/DECODER, regular KV cache)
+    and cross-attention (CrossAttention/ENCODER_DECODER, cross-attn KV
+    cache). Both share the same Q/K/V projection weights.
+
+    Note: Split attention uses separate softmax normalizations, which
+    differs from the original joint softmax. This is a trade-off for
+    vLLM KV cache compatibility.
     """
 
     def __init__(self, hidden_size, num_heads, num_kv_heads, head_dim,
@@ -296,11 +302,14 @@ class T5Gemma2MergedAttention(nn.Module):
                  cache_config=None, quant_config=None, prefix="",
                  rope_parameters=None):
         super().__init__()
+        from vllm.model_executor.layers.attention import CrossAttention
+
         tp_size = get_tensor_model_parallel_world_size()
         self.num_heads = num_heads // tp_size
         self.num_kv_heads = max(1, num_kv_heads // tp_size)
         self.head_dim = head_dim
 
+        # Shared projections for both self and cross attention
         self.q_proj = ColumnParallelLinear(
             hidden_size, num_heads * head_dim, bias=False,
             quant_config=quant_config, prefix=f"{prefix}.q_proj",
@@ -327,14 +336,23 @@ class T5Gemma2MergedAttention(nn.Module):
                 is_neox_style=True, rope_parameters=rope_parameters,
             )
 
-        self.attn = Attention(
+        # Self-attention (causal, with KV cache)
+        self.self_attn = Attention(
             self.num_heads, self.head_dim, self.head_dim ** -0.5,
             num_kv_heads=self.num_kv_heads,
             cache_config=cache_config, quant_config=quant_config,
             attn_type=AttentionType.DECODER,
             logits_soft_cap=attn_logit_softcapping,
             per_layer_sliding_window=sliding_window,
-            prefix=f"{prefix}.attn",
+            prefix=f"{prefix}.self_attn",
+        )
+
+        # Cross-attention (encoder-decoder, separate KV cache)
+        self.cross_attn = CrossAttention(
+            self.num_heads, self.head_dim, self.head_dim ** -0.5,
+            num_kv_heads=self.num_kv_heads,
+            cache_config=cache_config, quant_config=quant_config,
+            prefix=f"{prefix}.cross_attn",
         )
 
     def forward(self, hidden_states, encoder_hidden_states, positions):
@@ -352,6 +370,11 @@ class T5Gemma2MergedAttention(nn.Module):
         k_self = self.k_norm(k_self.unsqueeze(2)).squeeze(2)
         q, k_self = self.rotary_emb(positions, q, k_self)
 
+        # Self-attention (writes to decoder KV cache)
+        self_attn_out = self.self_attn(q, k_self, v_self)
+
+        # Cross-attention (encoder K/V written to cross-attn KV cache
+        # during prefill; reused from cache during decode)
         if encoder_hidden_states is not None:
             n_enc = encoder_hidden_states.shape[0]
             k_cross, _ = self.k_proj(encoder_hidden_states)
@@ -359,14 +382,16 @@ class T5Gemma2MergedAttention(nn.Module):
             k_cross = k_cross.view(n_enc, self.num_kv_heads, self.head_dim)
             v_cross = v_cross.view(n_enc, self.num_kv_heads, self.head_dim)
             k_cross = self.k_norm(k_cross.unsqueeze(2)).squeeze(2)
-            k = torch.cat([k_self, k_cross], dim=0)
-            v = torch.cat([v_self, v_cross], dim=0)
         else:
-            k = k_self
-            v = v_self
+            # Decode step: K/V come from cross-attention cache
+            k_cross = None
+            v_cross = None
 
-        attn_output = self.attn(q, k, v)
-        output, _ = self.o_proj(attn_output)
+        cross_attn_out = self.cross_attn(q, k_cross, v_cross)
+
+        # Combine self and cross attention outputs
+        combined = self_attn_out + cross_attn_out
+        output, _ = self.o_proj(combined)
         return output
 
 
@@ -442,7 +467,7 @@ class T5Gemma2DecoderLayer(nn.Module):
         if rope_params and attn_type in rope_params:
             rope_params = rope_params[attn_type]
 
-        self.self_attn = T5Gemma2MergedAttention(
+        self.self_attn = T5Gemma2DecoderSplitAttention(
             hidden_size=config["hidden_size"],
             num_heads=config["num_attention_heads"],
             num_kv_heads=config["num_key_value_heads"],
@@ -733,8 +758,8 @@ class T5Gemma2Model(nn.Module):
         self.decoder = T5Gemma2Decoder(
             vllm_config=vllm_config, prefix=f"{prefix}.decoder")
 
-    def forward(self, input_ids, positions, encoder_outputs,
-                intermediate_tensors, inputs_embeds=None):
+    def forward(self, input_ids, positions, encoder_outputs=None,
+                intermediate_tensors=None, inputs_embeds=None):
         return self.decoder(input_ids, positions, encoder_outputs,
                             intermediate_tensors, inputs_embeds)
 
@@ -909,11 +934,23 @@ class T5Gemma2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP
     def get_language_model(self):
         return self.model.decoder
 
-    def embed_input_ids(self, input_ids, multimodal_embeddings=None, **kw):
-        return self.model.decoder.embed_input_ids(input_ids)
+    def embed_input_ids(self, input_ids, multimodal_embeddings=None,
+                        is_multimodal=None, **kw):
+        """Embed decoder input_ids, replacing multimodal positions with
+        encoder outputs (which come from embed_multimodal)."""
+        embeds = self.model.decoder.embed_input_ids(input_ids)
+        if multimodal_embeddings and is_multimodal is not None:
+            mm_cat = torch.cat(multimodal_embeddings, dim=0)
+            embeds[is_multimodal] = mm_cat.to(embeds.dtype)
+        return embeds
 
     def embed_multimodal(self, **kwargs):
-        """Run the encoder on encoder_input_ids and return encoder outputs."""
+        """Run the encoder on encoder_input_ids and return encoder outputs.
+
+        Returns a list of (seq_len, hidden_size) tensors — one per encoder
+        input. The gpu_model_runner passes these as encoder_outputs kwarg
+        to forward() during the prefill step.
+        """
         encoder_input_ids = kwargs.get("encoder_input_ids",
                                        kwargs.get("input_ids"))
         if encoder_input_ids is None:
@@ -936,14 +973,18 @@ class T5Gemma2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP
             encoder_outputs.append(output)
         return encoder_outputs
 
-    def forward(self, input_ids, positions, encoder_outputs=None,
+    def forward(self, input_ids, positions,
                 intermediate_tensors=None, inputs_embeds=None,
-                **kwargs):
+                encoder_outputs=None, **kwargs):
+        # encoder_outputs is passed by gpu_model_runner when
+        # scheduled_encoder_inputs are present (prefill step).
         if encoder_outputs is not None:
-            encoder_outputs = torch.cat(encoder_outputs, dim=0)
-
-        return self.model(input_ids, positions, encoder_outputs,
-                          intermediate_tensors, inputs_embeds)
+            if isinstance(encoder_outputs, list) and encoder_outputs:
+                encoder_outputs = torch.cat(encoder_outputs, dim=0)
+            elif not isinstance(encoder_outputs, torch.Tensor):
+                encoder_outputs = None
+        return self.model(input_ids, positions,
+                          encoder_outputs, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states):
         return self.logits_processor(self.model.decoder.embed_tokens,
