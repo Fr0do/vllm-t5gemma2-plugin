@@ -11,7 +11,7 @@ pip install -e .
 ```
 
 Requires:
-- vLLM >= 0.19.0
+- vLLM >= 0.21.0
 - transformers (latest, with T5Gemma2 support)
 
 ## Usage
